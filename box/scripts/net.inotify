@@ -1,13 +1,13 @@
 #!/system/bin/sh
 
-# 检查模块是否已禁用
-if [ -f "/data/adb/modules/box_for_root/disable" ]; then
-  exit 0
-fi
-
 events="$1"
 # monitor_dir="$2"
 # monitor_file="$3"
+
+# 检查模块是否已禁用（wifi_cellular_clear 需在禁用模块时也能清理残留路由规则）
+if [ "${events}" != "wifi_cellular_clear" ] && [ -f "/data/adb/modules/box_for_root/disable" ]; then
+  exit 0
+fi
 
 export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH:/system/bin:/data/data/com.termux/files/usr/bin"
 
@@ -340,18 +340,219 @@ apply_network_control_policy() {
   control_log_msg "完成"
 }
 
-if [ "${events}" = "w" ]; then
-  reset_event_logs
-  if [ ! -f "${BASE_DIR}/settings.ini" ]; then
-    net_log_warn "未找到 settings.ini，跳过本次处理"
-    exit 0
+apply_portable_wifi_policy() {
+  [ "${enable_portable_wifi_redirect}" = "true" ] || return 0
+  if [ ! -f "${SCRIPTS_DIR}/ctr.utils" ]; then
+    net_log_warn "未找到 ctr.utils，跳过随身WiFi端口重定向"
+    return 0
   fi
 
-  . "${BASE_DIR}/settings.ini"
-  if [ -f "${BOX_PID_FILE}" ]; then
-    update_local_ip_rules
+  local current_ssid
+  local wifi_iface
+  local gw="${portable_wifi_gateway:-192.168.0.1}"
+  local port="${portable_wifi_port:-7890}"
+
+  . "${SCRIPTS_DIR}/ctr.utils"
+  current_ssid=$(get_current_ssid)
+  wifi_iface=$(get_wifi_iface)
+
+  while $iptables -t nat -D OUTPUT -p tcp -d 127.0.0.1 --dport "${port}" -j DNAT --to-destination "${gw}:${port}" >/dev/null 2>&1; do :; done
+  while $iptables -t nat -D POSTROUTING -p tcp -d "${gw}" --dport "${port}" -j MASQUERADE >/dev/null 2>&1; do :; done
+
+  if [ -n "${portable_wifi_ssid}" ] && [ "${current_ssid}" = "${portable_wifi_ssid}" ]; then
+    net_log_info "检测到随身WiFi ${portable_wifi_ssid}，配置 ${port} 端口重定向到 ${gw}"
+    sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.wlan0.route_localnet=1 >/dev/null 2>&1 || true
+    if [ -n "${wifi_iface}" ] && [ "${wifi_iface}" != "wlan0" ]; then
+      sysctl -w "net.ipv4.conf.${wifi_iface}.route_localnet=1" >/dev/null 2>&1 || true
+    fi
+    $iptables -t nat -I OUTPUT -p tcp -d 127.0.0.1 --dport "${port}" -j DNAT --to-destination "${gw}:${port}"
+    $iptables -t nat -I POSTROUTING -p tcp -d "${gw}" --dport "${port}" -j MASQUERADE
+    net_log_info "随身WiFi 端口重定向配置完成"
   else
-    net_log_info "未检测到运行中的核心进程，跳过防回环规则更新"
+    net_log_info "当前网络 [ ${current_ssid:-disconnected} ]，随身WiFi规则已清理"
   fi
-  apply_network_control_policy
-fi
+}
+
+clear_wifi_force_cellular_rules() {
+  while ip -4 rule del pref 17400 >/dev/null 2>&1; do :; done
+  while ip -4 rule del pref 17500 >/dev/null 2>&1; do :; done
+  while ip -6 rule del pref 17400 >/dev/null 2>&1; do :; done
+  while ip -6 rule del pref 17500 >/dev/null 2>&1; do :; done
+}
+
+get_rt_table_id() {
+  local dev="$1"
+  local tid=""
+  local ifidx=""
+  if [ -r /data/misc/net/rt_tables ]; then
+    tid=$(busybox awk -v d="${dev}" '$2 == d {print $1; exit}' /data/misc/net/rt_tables 2>/dev/null)
+  fi
+  if [ -z "${tid}" ] && [ -r "/sys/class/net/${dev}/ifindex" ]; then
+    ifidx=$(cat "/sys/class/net/${dev}/ifindex" 2>/dev/null)
+    [ -n "${ifidx}" ] && tid=$((1000 + ifidx))
+  fi
+  echo "${tid}"
+}
+
+get_iface_by_transport() {
+  local target="$1"
+  local need_inet="$2"
+  dumpsys connectivity 2>/dev/null | busybox awk -v t="${target}" -v ni="${need_inet}" '
+    function check_blk() {
+      if (blk == "") return
+      if (blk ~ ("Transports: ([^ ]*\\|)?" t "([] |]|$)") && blk ~ /NOT_RESTRICTED/ && blk !~ /Transports: [^ ]*VPN/) {
+        if (ni == "1" && blk !~ /INTERNET/) return
+        if (match(blk, /InterfaceName: [A-Za-z0-9_.-]+/)) {
+          iface = substr(blk, RSTART+15, RLENGTH-15)
+          gsub(/,/, "", iface)
+          print iface
+          found=1
+        }
+      }
+    }
+    /NetworkAgentInfo\{/ { check_blk(); if (found) exit; blk=$0; in_blk=1; next }
+    in_blk {
+      if ($0 ~ /^[[:space:]]*$/) { check_blk(); if (found) exit; blk=""; in_blk=0; next }
+      blk = blk " " $0
+    }
+    END { if (!found) check_blk() }
+  '
+}
+
+is_wifi_force_cellular_ssid_matched() {
+  local ssid="$1"
+  local item
+
+  [ -z "${wifi_force_cellular_ssids[*]}" ] && return 0
+  [ -z "${ssid}" ] || [ "${ssid}" = "unknown" ] && return 1
+
+  for item in "${wifi_force_cellular_ssids[@]}"; do
+    [ "${ssid}" = "${item}" ] && return 0
+  done
+  return 1
+}
+
+apply_wifi_force_cellular_policy() {
+  clear_wifi_force_cellular_rules
+  [ "${enable_wifi_force_cellular}" = "true" ] || return 0
+
+  local current_ssid=""
+  local wifi_if=""
+  local cell_if=""
+  local wifi_t4=""
+  local cell_t4=""
+  local cell_t6=""
+  local t_clat=""
+  local t_raw=""
+  local t_v6=""
+  local local_t=""
+  local subnet=""
+
+  if [ -n "${wifi_force_cellular_ssids[*]}" ]; then
+    if [ ! -f "${SCRIPTS_DIR}/ctr.utils" ]; then
+      net_log_warn "未找到 ctr.utils，跳过 WiFi 强制蜂窝策略"
+      return 0
+    fi
+    . "${SCRIPTS_DIR}/ctr.utils"
+    current_ssid=$(get_current_ssid)
+    if ! is_wifi_force_cellular_ssid_matched "${current_ssid}"; then
+      net_log_debug "当前 WiFi [ ${current_ssid:-unknown} ] 未命中强制蜂窝列表，已清理规则"
+      return 0
+    fi
+  fi
+
+  wifi_if=$(get_iface_by_transport "WIFI" "0")
+  if [ -z "${wifi_if}" ]; then
+    net_log_debug "未检测到活跃 WiFi 接口，跳过强制蜂窝策略"
+    return 0
+  fi
+
+  # 保持移动数据基带在连接 WiFi 时不断开
+  if [ "$(settings get global mobile_data_always_on 2>/dev/null)" != "1" ]; then
+    settings put global mobile_data_always_on 1 >/dev/null 2>&1 || true
+  fi
+
+  cell_if=$(get_iface_by_transport "CELLULAR" "1")
+  if [ -z "${cell_if}" ]; then
+    net_log_warn "未检测到可用蜂窝上网接口，跳过强制蜂窝路由配置"
+    return 0
+  fi
+
+  wifi_t4=$(get_rt_table_id "${wifi_if}")
+
+  # 优先兼容 464XLAT (v4-rmnet_data*) IPv4 路由表
+  if ip link show "v4-${cell_if}" >/dev/null 2>&1; then
+    t_clat=$(get_rt_table_id "v4-${cell_if}")
+    if [ -n "${t_clat}" ] && ip -4 route show table "${t_clat}" 2>/dev/null | grep -q '^default'; then
+      cell_t4="${t_clat}"
+    fi
+  fi
+  if [ -z "${cell_t4}" ]; then
+    t_raw=$(get_rt_table_id "${cell_if}")
+    if [ -n "${t_raw}" ] && ip -4 route show table "${t_raw}" 2>/dev/null | grep -q '^default'; then
+      cell_t4="${t_raw}"
+    fi
+  fi
+
+  t_v6=$(get_rt_table_id "${cell_if}")
+  if [ -n "${t_v6}" ] && ip -6 route show table "${t_v6}" 2>/dev/null | grep -q '^default'; then
+    cell_t6="${t_v6}"
+  fi
+
+  if [ -z "${cell_t4}" ] && [ -z "${cell_t6}" ]; then
+    net_log_warn "蜂窝接口 ${cell_if} 尚无默认路由表，跳过强制蜂窝路由配置"
+    return 0
+  fi
+
+  # 17400：放行 local_network 与 WiFi 直连子网（不放行 10.0.0.0/8，避免影响 ctwap 等运营商内网）
+  local_t=$(get_rt_table_id "local_network")
+  [ -n "${local_t}" ] && ip -4 rule add pref 17400 from all fwmark 0x0/0x10000 lookup "${local_t}" >/dev/null 2>&1 || true
+  if [ -n "${wifi_t4}" ]; then
+    ip -4 route show table "${wifi_t4}" 2>/dev/null \
+      | busybox awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && $1 != "0.0.0.0/0" {print $1}' \
+      | while IFS= read -r subnet; do
+          ip -4 rule add pref 17400 from all to "${subnet}" lookup "${wifi_t4}" >/dev/null 2>&1 || true
+        done
+  fi
+
+  # 17500：强制本机出站（代理核心 + 直连应用）走蜂窝路由表
+  [ -n "${cell_t4}" ] && ip -4 rule add pref 17500 from all iif lo lookup "${cell_t4}" >/dev/null 2>&1 || true
+  [ -n "${cell_t6}" ] && ip -6 rule add pref 17500 from all iif lo lookup "${cell_t6}" >/dev/null 2>&1 || true
+
+  net_log_info "WiFi 强制蜂窝策略已生效: wifi=${wifi_if}(table=${wifi_t4:-none}) -> cell=${cell_if}(v4=${cell_t4:-none}, v6=${cell_t6:-none})"
+}
+
+case "${events}" in
+  w)
+    reset_event_logs
+    if [ ! -f "${BASE_DIR}/settings.ini" ]; then
+      net_log_warn "未找到 settings.ini，跳过本次处理"
+      exit 0
+    fi
+
+    . "${BASE_DIR}/settings.ini"
+    if is_service_running; then
+      update_local_ip_rules
+      apply_wifi_force_cellular_policy
+      # 网络变化后给无 DNS 的蜂窝网络(如 ctwap)重新注入 DNS
+      if [ "${dns_inject}" != "false" ] && [ -x "${SCRIPTS_DIR}/dns.inject" ]; then
+        "${SCRIPTS_DIR}/dns.inject" watch >/dev/null 2>&1 &
+      fi
+    else
+      clear_wifi_force_cellular_rules
+      net_log_info "未检测到运行中的核心进程，跳过防回环规则更新"
+    fi
+    apply_portable_wifi_policy
+    apply_network_control_policy
+    ;;
+  wifi_cellular_apply)
+    if [ -f "${BASE_DIR}/settings.ini" ]; then
+      . "${BASE_DIR}/settings.ini"
+      apply_wifi_force_cellular_policy
+    fi
+    ;;
+  wifi_cellular_clear)
+    clear_wifi_force_cellular_rules
+    ;;
+esac

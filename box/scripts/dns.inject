@@ -1,0 +1,132 @@
+#!/system/bin/sh
+# dns.inject —— 给"没有 DNS 服务器"的蜂窝网络（如电信 ctwap APN）注入一个 DNS 服务器地址。
+#
+# 背景：ctwap 的 PDP 不下发 DNS，netd 中该网络为 "No DNS servers defined"，
+# 应用 getaddrinfo 会立即失败且不发出任何 53 端口报文，TProxy/Redirect/TUN 都无从劫持。
+# （VPN 类客户端如 NekoBox 不受影响，因为 VPN 网络自带 DNS。）
+# 注入后 netd 才会真正发出 DNS 查询，再由 box 的 iptables 规则劫持到内核的 DNS 端口。
+#
+# 用法:
+#   dns.inject            立即检查并注入一次
+#   dns.inject watch      网络刚变化时使用：在约 24 秒内多次重试（等系统先下发完自己的空配置）
+#
+# 可选设置（写在 /data/adb/box/settings.ini）:
+#   dns_inject="false"              关闭本功能
+#   dns_inject_server="223.5.5.5"   注入的地址（box 运行时会被劫持到内核 DNS，填任意公网 DNS 即可）
+#
+# 只处理: 纯蜂窝(非 VPN) + 当前没有任何 DNS 服务器 + 单一接口 的网络，其余网络不会被改动。
+# 网络断开重连后配置会随之消失，所以需要由 box.iptables / net.inotify 的钩子再次调用。
+
+export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH:/system/bin"
+
+run_path="/data/adb/box/run"
+log_file="${run_path}/dns_inject.log"
+pid_file="${run_path}/dns_inject.pid"
+settings="/data/adb/box/settings.ini"
+
+dns_inject="true"
+dns_inject_server="223.5.5.5"
+if [ -r "${settings}" ]; then
+  _v=$(sed -n 's/^dns_inject="\{0,1\}\([a-z]*\)"\{0,1\}.*/\1/p' "${settings}" | tail -n 1)
+  [ -n "${_v}" ] && dns_inject="${_v}"
+  _v=$(sed -n 's/^dns_inject_server="\{0,1\}\([0-9a-fA-F:.]*\)"\{0,1\}.*/\1/p' "${settings}" | tail -n 1)
+  [ -n "${_v}" ] && dns_inject_server="${_v}"
+fi
+[ "${dns_inject}" = "false" ] && exit 0
+DNS="${dns_inject_server}"
+
+log_line() {
+  mkdir -p "${run_path}" 2>/dev/null
+  # 日志超过 ~16KB 时清空，避免无限增长
+  if [ -f "${log_file}" ] && [ "$(wc -c < "${log_file}")" -gt 16384 ]; then
+    : > "${log_file}"
+  fi
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "${log_file}"
+  echo "$*"
+}
+
+# String16 在 Parcel 中占用的字节数: 4(长度) + (字符数+1)*2 向上取整到 4
+s16len() {
+  echo $(( 4 + ( (${#1} + 1) * 2 + 3 ) / 4 * 4 ))
+}
+
+inject() {
+  # $1=netId $2=接口名 $3=metered(0/1)
+  local id="$1" ifn="$2" metered="$3" size out
+  # IDnsResolver.setResolverConfiguration(ResolverParamsParcel)，事务码 3
+  # size 为 ResolverParamsParcel 总字节数（含 size 字段自身）
+  size=$(( 4 + 28 + 4 + $(s16len "$DNS") + 4 + 8 + 4 + 4 + 8 + 4 + 20 + 8 + 4 + 4 + 4 + $(s16len "$ifn") ))
+  # 字段顺序: netId, sampleValiditySeconds, successThreshold, minSamples, maxSamples,
+  #           baseTimeoutMsec, retryCount, servers[], domains[], tlsName, tlsServers[],
+  #           tlsFingerprints[], caCertificate, tlsConnectTimeoutMs, resolverOptions,
+  #           transportTypes[](0=CELLULAR), meteredNetwork, dohParams(null), interfaceNames[]
+  out=$(service call dnsresolver 3 \
+    i32 1 i32 "$size" \
+    i32 "$id" i32 1800 i32 25 i32 8 i32 64 i32 5000 i32 2 \
+    i32 1 s16 "$DNS" \
+    i32 0 \
+    s16 "" \
+    i32 0 \
+    i32 0 \
+    s16 "" \
+    i32 0 \
+    i32 1 i32 16 i32 0 i32 0 i32 0 \
+    i32 1 i32 0 \
+    i32 "$metered" \
+    i32 0 \
+    i32 1 s16 "$ifn" 2>&1 | tr -d '\t\n')
+  case "$out" in
+    *"Parcel(00000000 "*) log_line "已注入 DNS: netId=$id iface=$ifn dns=$DNS" ;;
+    *) log_line "注入失败: netId=$id iface=$ifn dns=$DNS -> $out" ;;
+  esac
+}
+
+run_once() {
+  local line id="" nodns=0 ifn="" transport="" m
+  dumpsys dnsresolver 2>/dev/null | while IFS= read -r line; do
+    case "$line" in
+      "NetId: "*)
+        id="${line#NetId: }"; nodns=0; ifn=""; transport="" ;;
+      *"No DNS servers defined"*)
+        nodns=1 ;;
+      *"Interface names: ["*)
+        ifn="${line#*[}"; ifn="${ifn%%]*}" ;;
+      *"TransportType: "*)
+        transport="${line#*TransportType: }" ;;
+      *"Metered: "*)
+        if [ -n "$id" ] && [ "$nodns" = "1" ] && [ "$transport" = "CELLULAR" ] && [ -n "$ifn" ]; then
+          case "$ifn" in
+            *,*|*" "*) ;;
+            *)
+              case "$line" in *true*) m=1 ;; *) m=0 ;; esac
+              inject "$id" "$ifn" "$m" ;;
+          esac
+        fi
+        id="" ;;
+    esac
+  done
+}
+
+watch() {
+  local old d
+  mkdir -p "${run_path}" 2>/dev/null
+  # 新事件到来时取代上一个仍在重试的实例，避免堆积
+  if [ -f "${pid_file}" ]; then
+    old=$(cat "${pid_file}" 2>/dev/null)
+    if [ -n "${old}" ] && [ "${old}" != "$$" ] && grep -q "dns.inject" "/proc/${old}/cmdline" 2>/dev/null; then
+      kill "${old}" 2>/dev/null
+    fi
+  fi
+  echo "$$" > "${pid_file}"
+  # 在 t≈1,3,6,12,24 秒各检查一次
+  for d in 1 2 3 6 12; do
+    sleep "$d"
+    run_once >/dev/null
+  done
+  [ "$(cat "${pid_file}" 2>/dev/null)" = "$$" ] && rm -f "${pid_file}"
+}
+
+case "$1" in
+  watch) watch ;;
+  *) run_once ;;
+esac
